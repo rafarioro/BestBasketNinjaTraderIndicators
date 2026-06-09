@@ -1,0 +1,613 @@
+#region Using declarations
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.Windows.Media;
+
+using NinjaTrader.NinjaScript;
+using NinjaTrader.NinjaScript.Indicators;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Indicators
+{
+    public class MyCustomIndicator7 : Indicator
+    {
+        private const int StateCount = 9;
+
+        private EMA emaFast;
+        private EMA emaRef;
+        private ATR atr;
+        private ADX adx;
+
+        private int[,] transitionCounts;
+        private Queue<int> transitionFromQueue;
+        private Queue<int> transitionToQueue;
+
+        private int previousState = -1;
+
+        private enum MarketState
+        {
+            StrongBear     = 0,
+            BearTrend      = 1,
+            BearPullback   = 2,
+            BearRejection  = 3,
+            Compression    = 4,
+            BullPullback   = 5,
+            BullReclaim    = 6,
+            BullTrend      = 7,
+            StrongBull     = 8
+        }
+
+        [NinjaScriptProperty]
+        [Range(5, 100)]
+        [Display(Name = "Fast EMA Length", Order = 1, GroupName = "State Engine")]
+        public int FastEmaLength { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(5, 150)]
+        [Display(Name = "Reference EMA Length", Order = 2, GroupName = "State Engine")]
+        public int ReferenceEmaLength { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(2, 50)]
+        [Display(Name = "ATR Length", Order = 3, GroupName = "State Engine")]
+        public int AtrLength { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(2, 50)]
+        [Display(Name = "ADX Length", Order = 4, GroupName = "State Engine")]
+        public int AdxLength { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(2, 30)]
+        [Display(Name = "Slope Bars", Order = 5, GroupName = "State Engine")]
+        public int SlopeBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 20)]
+        [Display(Name = "Momentum Bars", Order = 6, GroupName = "State Engine")]
+        public int MomentumBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(50, 2000)]
+        [Display(Name = "Transition Lookback", Order = 7, GroupName = "Markov Chain")]
+        public int TransitionLookback { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 200)]
+        [Display(Name = "Min Samples For Confidence", Order = 8, GroupName = "Markov Chain")]
+        public int MinSamplesForConfidence { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 10.0)]
+        [Display(Name = "Laplace Smoothing", Order = 9, GroupName = "Markov Chain")]
+        public double LaplaceSmoothing { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.1, 5.0)]
+        [Display(Name = "One Step Weight", Order = 10, GroupName = "Markov Chain")]
+        public double OneStepWeight { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.1, 5.0)]
+        [Display(Name = "Two Step Weight", Order = 11, GroupName = "Markov Chain")]
+        public double TwoStepWeight { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.1, 5.0)]
+        [Display(Name = "Three Step Weight", Order = 12, GroupName = "Markov Chain")]
+        public double ThreeStepWeight { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.01, 3.0)]
+        [Display(Name = "Slope Threshold ATR", Order = 13, GroupName = "ES Tuning")]
+        public double SlopeThresholdAtr { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.01, 3.0)]
+        [Display(Name = "Flat Slope Threshold ATR", Order = 14, GroupName = "ES Tuning")]
+        public double FlatSlopeThresholdAtr { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.05, 5.0)]
+        [Display(Name = "Weak Momentum ATR", Order = 15, GroupName = "ES Tuning")]
+        public double WeakMomentumAtr { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.05, 5.0)]
+        [Display(Name = "Strong Momentum ATR", Order = 16, GroupName = "ES Tuning")]
+        public double StrongMomentumAtr { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.1, 3.0)]
+        [Display(Name = "Pullback ATR Allowance", Order = 17, GroupName = "ES Tuning")]
+        public double PullbackAtrAllowance { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.05, 2.0)]
+        [Display(Name = "Compression Range ATR", Order = 18, GroupName = "ES Tuning")]
+        public double CompressionRangeAtr { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.05, 2.0)]
+        [Display(Name = "Compression Body ATR", Order = 19, GroupName = "ES Tuning")]
+        public double CompressionBodyAtr { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 50)]
+        [Display(Name = "Compression ADX", Order = 20, GroupName = "ES Tuning")]
+        public double CompressionAdx { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "Trend Bias Threshold", Order = 21, GroupName = "Visual")]
+        public double TrendBiasThreshold { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "Minimum Confidence", Order = 22, GroupName = "Visual")]
+        public double MinimumConfidence { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "Maximum Chop Risk", Order = 23, GroupName = "Visual")]
+        public double MaximumChopRisk { get; set; }
+
+        protected override void OnStateChange()
+        {
+            if (State == State.SetDefaults)
+            {
+                Name = "Markov ES Trend Bias";
+                Description = "Single-line Markov-chain trend bias engine optimized for ES intraday trend trading.";
+                Calculate = Calculate.OnBarClose;
+                IsOverlay = false;
+                DisplayInDataBox = true;
+                PaintPriceMarkers = false;
+                IsSuspendedWhileInactive = true;
+
+                FastEmaLength = 21;
+                ReferenceEmaLength = 37;
+                AtrLength = 14;
+                AdxLength = 14;
+                SlopeBars = 8;
+                MomentumBars = 4;
+
+                TransitionLookback = 390;
+                MinSamplesForConfidence = 25;
+                LaplaceSmoothing = 1.0;
+
+                OneStepWeight = 1.0;
+                TwoStepWeight = 1.5;
+                ThreeStepWeight = 1.0;
+
+                SlopeThresholdAtr = 0.18;
+                FlatSlopeThresholdAtr = 0.08;
+                WeakMomentumAtr = 0.18;
+                StrongMomentumAtr = 0.55;
+                PullbackAtrAllowance = 0.75;
+
+                CompressionRangeAtr = 0.65;
+                CompressionBodyAtr = 0.30;
+                CompressionAdx = 14;
+
+                TrendBiasThreshold = 35;
+                MinimumConfidence = 35;
+                MaximumChopRisk = 45;
+
+                AddPlot(Brushes.White, "MarkovBias");
+            }
+            else if (State == State.Configure)
+            {
+                Plots[0].Width = 3;
+            }
+            else if (State == State.DataLoaded)
+            {
+                emaFast = EMA(FastEmaLength);
+                emaRef = EMA(ReferenceEmaLength);
+                atr = ATR(AtrLength);
+                adx = ADX(AdxLength);
+
+                transitionCounts = new int[StateCount, StateCount];
+                transitionFromQueue = new Queue<int>();
+                transitionToQueue = new Queue<int>();
+
+                previousState = -1;
+            }
+        }
+
+        protected override void OnBarUpdate()
+        {
+            Values[0][0] = double.NaN;
+
+            int minBarsNeeded =
+                Math.Max(Math.Max(FastEmaLength, ReferenceEmaLength), Math.Max(AtrLength, AdxLength))
+                + Math.Max(SlopeBars, MomentumBars)
+                + 5;
+
+            if (CurrentBar < minBarsNeeded)
+                return;
+
+            int currentState = ClassifyMarketState();
+
+            if (previousState >= 0)
+                AddTransition(previousState, currentState);
+
+            previousState = currentState;
+
+            double bullProbability;
+            double bearProbability;
+            double chopRisk;
+            double confidence;
+            double biasScore;
+
+            CalculateMarkovOutput(
+                currentState,
+                out bullProbability,
+                out bearProbability,
+                out chopRisk,
+                out confidence,
+                out biasScore
+            );
+
+            double finalBias = biasScore;
+
+            if (confidence < MinimumConfidence || chopRisk > MaximumChopRisk)
+                finalBias = 0;
+
+            Values[0][0] = finalBias;
+
+            ColorBiasPlot(finalBias, confidence, chopRisk);
+        }
+
+        private int ClassifyMarketState()
+        {
+            double atrValue = Math.Max(atr[0], TickSize);
+
+            double emaFastValue = emaFast[0];
+            double emaRefValue = emaRef[0];
+
+            double refSlope = (emaRef[0] - emaRef[SlopeBars]) / atrValue;
+            double fastSlope = (emaFast[0] - emaFast[SlopeBars]) / atrValue;
+            double momentum = (Close[0] - Close[MomentumBars]) / atrValue;
+
+            double range = Math.Max(High[0] - Low[0], TickSize);
+            double body = Close[0] - Open[0];
+            double bodyAtr = body / atrValue;
+            double absBodyAtr = Math.Abs(bodyAtr);
+            double rangeAtr = range / atrValue;
+
+            double closeLocation = (Close[0] - Low[0]) / range;
+            double distanceFromRef = (Close[0] - emaRefValue) / atrValue;
+            double emaSeparation = (emaFastValue - emaRefValue) / atrValue;
+
+            bool bullContext =
+                emaFastValue > emaRefValue &&
+                refSlope > -FlatSlopeThresholdAtr &&
+                Close[0] > emaRefValue - PullbackAtrAllowance * atrValue;
+
+            bool bearContext =
+                emaFastValue < emaRefValue &&
+                refSlope < FlatSlopeThresholdAtr &&
+                Close[0] < emaRefValue + PullbackAtrAllowance * atrValue;
+
+            bool compression =
+                (
+                    rangeAtr <= CompressionRangeAtr &&
+                    absBodyAtr <= CompressionBodyAtr &&
+                    Math.Abs(momentum) <= WeakMomentumAtr
+                )
+                ||
+                (
+                    adx[0] <= CompressionAdx &&
+                    Math.Abs(refSlope) <= FlatSlopeThresholdAtr &&
+                    Math.Abs(distanceFromRef) <= PullbackAtrAllowance
+                );
+
+            if (compression)
+                return (int)MarketState.Compression;
+
+            bool crossedAboveFast =
+                Close[0] > emaFastValue &&
+                Close[1] <= emaFast[1];
+
+            bool crossedBelowFast =
+                Close[0] < emaFastValue &&
+                Close[1] >= emaFast[1];
+
+            if (bullContext && crossedAboveFast && bodyAtr > 0 && closeLocation >= 0.60)
+                return (int)MarketState.BullReclaim;
+
+            if (bearContext && crossedBelowFast && bodyAtr < 0 && closeLocation <= 0.40)
+                return (int)MarketState.BearRejection;
+
+            if (
+                refSlope >= SlopeThresholdAtr &&
+                fastSlope >= SlopeThresholdAtr &&
+                momentum >= StrongMomentumAtr &&
+                bodyAtr > 0 &&
+                closeLocation >= 0.65 &&
+                Close[0] > emaRefValue
+            )
+                return (int)MarketState.StrongBull;
+
+            if (
+                refSlope <= -SlopeThresholdAtr &&
+                fastSlope <= -SlopeThresholdAtr &&
+                momentum <= -StrongMomentumAtr &&
+                bodyAtr < 0 &&
+                closeLocation <= 0.35 &&
+                Close[0] < emaRefValue
+            )
+                return (int)MarketState.StrongBear;
+
+            if (
+                bullContext &&
+                refSlope >= SlopeThresholdAtr &&
+                momentum >= WeakMomentumAtr &&
+                Close[0] >= emaFastValue
+            )
+                return (int)MarketState.BullTrend;
+
+            if (
+                bearContext &&
+                refSlope <= -SlopeThresholdAtr &&
+                momentum <= -WeakMomentumAtr &&
+                Close[0] <= emaFastValue
+            )
+                return (int)MarketState.BearTrend;
+
+            if (
+                bullContext &&
+                (
+                    Close[0] < emaFastValue ||
+                    bodyAtr < 0 ||
+                    momentum < 0
+                ) &&
+                distanceFromRef >= -PullbackAtrAllowance
+            )
+                return (int)MarketState.BullPullback;
+
+            if (
+                bearContext &&
+                (
+                    Close[0] > emaFastValue ||
+                    bodyAtr > 0 ||
+                    momentum > 0
+                ) &&
+                distanceFromRef <= PullbackAtrAllowance
+            )
+                return (int)MarketState.BearPullback;
+
+            if (emaSeparation > 0 && refSlope > 0)
+                return (int)MarketState.BullTrend;
+
+            if (emaSeparation < 0 && refSlope < 0)
+                return (int)MarketState.BearTrend;
+
+            return (int)MarketState.Compression;
+        }
+
+        private void AddTransition(int fromState, int toState)
+        {
+            if (fromState < 0 || fromState >= StateCount || toState < 0 || toState >= StateCount)
+                return;
+
+            transitionCounts[fromState, toState]++;
+            transitionFromQueue.Enqueue(fromState);
+            transitionToQueue.Enqueue(toState);
+
+            while (transitionFromQueue.Count > TransitionLookback)
+            {
+                int oldFrom = transitionFromQueue.Dequeue();
+                int oldTo = transitionToQueue.Dequeue();
+
+                if (transitionCounts[oldFrom, oldTo] > 0)
+                    transitionCounts[oldFrom, oldTo]--;
+            }
+        }
+
+        private void CalculateMarkovOutput(
+            int currentState,
+            out double bullProbability,
+            out double bearProbability,
+            out double chopRisk,
+            out double confidence,
+            out double biasScore)
+        {
+            double[,] probabilityMatrix = BuildProbabilityMatrix();
+
+            double[] p1 = GetRow(probabilityMatrix, currentState);
+            double[] p2 = MultiplyVectorByMatrix(p1, probabilityMatrix);
+            double[] p3 = MultiplyVectorByMatrix(p2, probabilityMatrix);
+
+            double weightTotal = OneStepWeight + TwoStepWeight + ThreeStepWeight;
+
+            double[] combined = new double[StateCount];
+
+            for (int i = 0; i < StateCount; i++)
+            {
+                combined[i] =
+                    (p1[i] * OneStepWeight +
+                     p2[i] * TwoStepWeight +
+                     p3[i] * ThreeStepWeight) / weightTotal;
+            }
+
+            NormalizeVector(combined);
+
+            double bull =
+                combined[(int)MarketState.BullPullback] +
+                combined[(int)MarketState.BullReclaim] +
+                combined[(int)MarketState.BullTrend] +
+                combined[(int)MarketState.StrongBull];
+
+            double bear =
+                combined[(int)MarketState.StrongBear] +
+                combined[(int)MarketState.BearTrend] +
+                combined[(int)MarketState.BearPullback] +
+                combined[(int)MarketState.BearRejection];
+
+            double chop =
+                combined[(int)MarketState.Compression];
+
+            bullProbability = Clamp(bull * 100.0, 0, 100);
+            bearProbability = Clamp(bear * 100.0, 0, 100);
+            chopRisk = Clamp(chop * 100.0, 0, 100);
+
+            int rowSamples = GetRowTotal(currentState);
+            double sampleScore = Clamp(rowSamples / (double)MinSamplesForConfidence, 0, 1);
+
+            double entropy = GetNormalizedEntropy(combined);
+            double certainty = 1.0 - entropy;
+
+            confidence = Clamp(100.0 * sampleScore * (0.35 + 0.65 * certainty), 0, 100);
+
+            double rawBias = bullProbability - bearProbability;
+
+            biasScore = Clamp(rawBias * (0.50 + 0.50 * confidence / 100.0), -100, 100);
+        }
+
+        private double[,] BuildProbabilityMatrix()
+        {
+            double[,] matrix = new double[StateCount, StateCount];
+
+            for (int from = 0; from < StateCount; from++)
+            {
+                int rowTotal = GetRowTotal(from);
+                double denominator = rowTotal + LaplaceSmoothing * StateCount;
+
+                if (denominator <= 0)
+                {
+                    for (int to = 0; to < StateCount; to++)
+                        matrix[from, to] = 1.0 / StateCount;
+
+                    continue;
+                }
+
+                for (int to = 0; to < StateCount; to++)
+                {
+                    matrix[from, to] =
+                        (transitionCounts[from, to] + LaplaceSmoothing) / denominator;
+                }
+            }
+
+            return matrix;
+        }
+
+        private int GetRowTotal(int state)
+        {
+            if (state < 0 || state >= StateCount)
+                return 0;
+
+            int total = 0;
+
+            for (int to = 0; to < StateCount; to++)
+                total += transitionCounts[state, to];
+
+            return total;
+        }
+
+        private double[] GetRow(double[,] matrix, int row)
+        {
+            double[] result = new double[StateCount];
+
+            if (row < 0 || row >= StateCount)
+            {
+                for (int i = 0; i < StateCount; i++)
+                    result[i] = 1.0 / StateCount;
+
+                return result;
+            }
+
+            for (int i = 0; i < StateCount; i++)
+                result[i] = matrix[row, i];
+
+            NormalizeVector(result);
+            return result;
+        }
+
+        private double[] MultiplyVectorByMatrix(double[] vector, double[,] matrix)
+        {
+            double[] result = new double[StateCount];
+
+            for (int to = 0; to < StateCount; to++)
+            {
+                double sum = 0;
+
+                for (int from = 0; from < StateCount; from++)
+                    sum += vector[from] * matrix[from, to];
+
+                result[to] = sum;
+            }
+
+            NormalizeVector(result);
+            return result;
+        }
+
+        private void NormalizeVector(double[] vector)
+        {
+            double sum = 0;
+
+            for (int i = 0; i < vector.Length; i++)
+            {
+                if (double.IsNaN(vector[i]) || double.IsInfinity(vector[i]) || vector[i] < 0)
+                    vector[i] = 0;
+
+                sum += vector[i];
+            }
+
+            if (sum <= 0)
+            {
+                for (int i = 0; i < vector.Length; i++)
+                    vector[i] = 1.0 / vector.Length;
+
+                return;
+            }
+
+            for (int i = 0; i < vector.Length; i++)
+                vector[i] /= sum;
+        }
+
+        private double GetNormalizedEntropy(double[] probabilities)
+        {
+            double entropy = 0;
+
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                double p = probabilities[i];
+
+                if (p > 0)
+                    entropy += -p * Math.Log(p);
+            }
+
+            return Clamp(entropy / Math.Log(probabilities.Length), 0, 1);
+        }
+
+        private void ColorBiasPlot(double finalBias, double confidence, double chopRisk)
+        {
+            if (confidence < MinimumConfidence || chopRisk > MaximumChopRisk || Math.Abs(finalBias) < TrendBiasThreshold)
+            {
+                PlotBrushes[0][0] = Brushes.Gray;
+                return;
+            }
+
+            if (finalBias >= TrendBiasThreshold)
+                PlotBrushes[0][0] = Brushes.LimeGreen;
+            else if (finalBias <= -TrendBiasThreshold)
+                PlotBrushes[0][0] = Brushes.Red;
+            else
+                PlotBrushes[0][0] = Brushes.White;
+        }
+
+        private double Clamp(double value, double min, double max)
+        {
+            if (value < min)
+                return min;
+
+            if (value > max)
+                return max;
+
+            return value;
+        }
+    }
+}
